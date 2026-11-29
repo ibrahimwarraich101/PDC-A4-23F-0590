@@ -4,6 +4,8 @@ Throw n random points into the unit square [0, 1) x [0, 1). The fraction that la
 inside the quarter circle x^2 + y^2 <= 1 tends to pi/4, so pi ~= 4 * hits / n.
 """
 
+from multiprocessing import Pool
+
 import numpy as np
 
 # Points are generated in blocks so memory stays bounded for large n
@@ -33,3 +35,29 @@ def count_hits(n, seed):
 def estimate_pi_serial(n, seed=12345):
     """Serial baseline (T_S): one process does all n samples."""
     return 4.0 * count_hits(n, seed) / n
+
+
+def split_work(n, p):
+    """Split n samples into p near-equal parts (the first n % p parts get one extra)."""
+    base, extra = divmod(n, p)
+    return [base + (1 if i < extra else 0) for i in range(p)]
+
+
+def estimate_pi_parallel(n, p, pool=None, seed=12345):
+    """Parallel version: p worker processes each count hits for about n/p points.
+
+    Each worker gets its own independent random stream (SeedSequence.spawn),
+    so no two workers produce the same points. The main process then adds
+    the p partial counts together, which is the reduction step.
+
+    `pool` lets the caller reuse an existing Pool of p workers. The timing loop
+    does this so that process start-up isn't counted again on every run.
+    """
+    sizes = split_work(n, p)
+    seeds = np.random.SeedSequence(seed).spawn(p)
+    if pool is None:
+        with Pool(processes=p) as own_pool:
+            partial = own_pool.starmap(count_hits, zip(sizes, seeds))
+    else:
+        partial = pool.starmap(count_hits, zip(sizes, seeds))
+    return 4.0 * sum(partial) / n
