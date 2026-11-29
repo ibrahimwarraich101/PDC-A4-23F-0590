@@ -11,3 +11,6 @@ env/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Smoke-test output from `python src/main.py --quick`
+results/quick_timings.csv
