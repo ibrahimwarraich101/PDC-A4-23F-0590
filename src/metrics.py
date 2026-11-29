@@ -16,10 +16,13 @@ Reads results/raw_timings.csv, takes the median of the repeated runs for every
 f is the experimentally determined serial fraction: Amdahl's law solved for f
 using the measured speedup. If f stays flat as p grows, the limit is truly serial
 work; if it grows with p, the limit is parallel overhead (start-up, IPC, contention).
+
+Bonus: isoefficiency() estimates the n needed to keep E >= 0.6 as p doubles.
 """
 
 import os
 
+import numpy as np
 import pandas as pd
 
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -79,6 +82,60 @@ def print_table(m):
     print(line)
 
 
+def isoefficiency(m, target=0.6):
+    """Bonus: estimate the smallest n that keeps E >= target for each p.
+
+    Model fitted to the measurements (least squares, weighted by 1/n so every
+    size counts equally):
+        T_S(n)    = a * n                 serial work is linear in n
+        T_o(n, p) = b_p + c_p * n         fixed cost per call (task dispatch, IPC,
+                                          reduction) + per-point cost (shared memory
+                                          bandwidth / hyper-threads competing for a core)
+    Since E = T_S / (T_S + T_o), E >= target  <=>  T_S >= K * T_o with K = target/(1-target):
+        n_min = K * b_p / (a - K * c_p)    if a > K * c_p
+    otherwise no n is large enough: E only tends to a / (a + c_p) as n grows.
+    """
+    k = target / (1.0 - target)
+    serial = m[m.p == 1].drop_duplicates("n")
+    a = np.polyfit(serial.n, serial.T_S, 1, w=1.0 / serial.n)[0]
+    out = []
+    for p, g in m[m.p > 1].groupby("p"):
+        c, b = np.polyfit(g.n, g.overhead, 1, w=1.0 / g.n)
+        b = max(b, 0.0)
+        e_limit = a / (a + c) if c > 0 else 1.0
+        n_min = k * b / (a - k * c) if a > k * c else float("inf")
+        out.append({"p": int(p), "b": b, "c": c, "e_limit": e_limit, "n_min": n_min})
+    return a, pd.DataFrame(out)
+
+
+def print_isoefficiency(m, target=0.6):
+    a, iso = isoefficiency(m, target)
+    print(f"Bonus: isoefficiency estimate (problem size needed to keep E >= {target})")
+    print(f"  Fitted T_S(n) = {a:.3e} * n  seconds;  overhead model T_o = b + c*n")
+    print(f"  {'p':>3} {'b (s)':>9} {'c (s/pt)':>10} {'E as n->inf':>12} {'n needed':>14} {'growth vs p/2':>14}")
+    prev = None
+    for r in iso.itertuples(index=False):
+        n_txt = "unreachable" if np.isinf(r.n_min) else f"{r.n_min:,.0f}"
+        if prev is None or np.isinf(prev):
+            g_txt = "-"
+        elif np.isinf(r.n_min):
+            g_txt = "inf"
+        else:
+            g_txt = f"x{r.n_min / prev:.1f}"
+        print(f"  {r.p:>3} {r.b:>9.4f} {r.c:>10.2e} {r.e_limit:>12.3f} {n_txt:>14} {g_txt:>14}")
+        prev = r.n_min
+    reachable = iso[~np.isinf(iso.n_min)]
+    if len(reachable) >= 2:
+        r0, r1 = reachable.iloc[-2], reachable.iloc[-1]
+        print(f"  Doubling p from {int(r0.p)} to {int(r1.p)} needs about {r1.n_min / r0.n_min:.1f}x more "
+              f"points to hold E >= {target}.")
+    for r in iso[np.isinf(iso.n_min)].itertuples(index=False):
+        print(f"  At p = {r.p} the per-point overhead caps efficiency at about {r.e_limit:.3f}, so no n reaches "
+              f"E >= {target}. The workers compete for physical cores (hyper-threading) and "
+              f"memory bandwidth, so this limit comes from the hardware, not from problem size.")
+    print()
+
+
 def main():
     raw = pd.read_csv(RAW_CSV)
     m = compute_metrics(raw)
@@ -86,6 +143,7 @@ def main():
     print("Performance metrics (median of runs per configuration)")
     print_table(m)
     print(f"Wrote {len(m)} rows to {os.path.relpath(METRICS_CSV, ROOT)}\n")
+    print_isoefficiency(m)
     return m
 
 
